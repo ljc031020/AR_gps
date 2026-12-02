@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>B1 — 신호</title>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.181.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.181.0/examples/jsm/",
+      "locar": "https://unpkg.com/locar@0.2.12/dist/locar.es.js"
+    }
+  }
+  </script>
+
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: #000;
+      overflow: hidden;
+      font-family: -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+      color: #ECE8DF;
+    }
+
+    /* z-index: LocAR 3D 캔버스가 999 이므로 화면 UI 는 그보다 크게 둡니다 */
+    #hud {
+      position: fixed; top: 14px; left: 14px; right: 14px; z-index: 2000;
+      display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none;
+      text-shadow: 0 1px 4px rgba(0,0,0,.6);
+    }
+    #title { font-size: 13px; letter-spacing: .2em; }
+    #title b { font-size: 22px; letter-spacing: .04em; margin-right: .35em; }
+    #dist { font-size: 13px; text-align: right; line-height: 1.5; }
+    #dist small { display: block; font-size: 11px; opacity: .75; }
+
+    #hint {
+      position: fixed; left: 0; right: 0; bottom: 92px; z-index: 2000; text-align: center;
+      font-size: 13px; letter-spacing: .04em; text-shadow: 0 1px 4px rgba(0,0,0,.7);
+      pointer-events: none; transition: opacity .6s;
+    }
+
+    #flash { position: fixed; inset: 0; z-index: 1500; background: #f4f7ff; opacity: 0; pointer-events: none; }
+
+    #startButton {
+      display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 2000;
+      padding: 16px 26px; border: 0; border-radius: 12px; background: white; font-size: 17px;
+    }
+
+    #controls {
+      position: fixed; bottom: 25px; left: 0; right: 0; z-index: 2000;
+      display: flex; justify-content: center; gap: 12px;
+    }
+    #controls button {
+      padding: 10px 16px; border: 1px solid rgba(236,232,223,.5); border-radius: 20px;
+      background: rgba(0,0,0,.55); color: #ECE8DF; font-size: 13px; white-space: nowrap; touch-action: manipulation;
+    }
+    #controls button.on { background: #ECE8DF; color: #141414; }
+  </style>
+</head>
+
+<body>
+
+  <div id="hud">
+    <div id="title"><b>B1</b>신호</div>
+    <div id="dist">AR 준비 중...<small></small></div>
+  </div>
+  <div id="hint"></div>
+  <div id="flash"></div>
+
+  <button id="startButton">카메라 시작</button>
+
+  <div id="controls">
+    <button id="soundButton">소리 켜기</button>
+    <button id="reset">초기화</button>
+  </div>
+
+  <script type="module">
+
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import * as LocAR from "locar";
+
+    const distEl = document.getElementById("dist");
+    const hintEl = document.getElementById("hint");
+    const flashEl = document.getElementById("flash");
+    const startButton = document.getElementById("startButton");
+    const soundButton = document.getElementById("soundButton");
+
+
+    // ▼▼▼ 이 오브젝트의 위치: GPS 측정 페이지에서 구한 평균 위도(lat), 경도(lng) — 텐트 때 쓴 값 그대로 ▼▼▼
+    const OBJECT_LAT = 36.8501519;
+    const OBJECT_LNG = 127.1510528;
+
+    // 설정 제일중요!!!!!!!
+    const cfg = {
+      modelFile: "./media/tent.glb",   // 텐트(직접 모델링, 최적화본 120KB)
+      imageFile: "./media/stairs.jpg", // 창 너머 계단(직접 렌더)
+      rainFile: "./media/rain.mp3",    // 빗소리(직접 합성)
+      thunderFile: "./media/thunder.mp3",
+
+      modelSize: 3.0,       // 텐트의 가장 긴 변(높이)을 이 길이(m)로 자동 맞춤
+      eyeHeight: 1.4,       // 폰을 든 높이(m) 사람의 시선값!!!
+      lift: 0.0,            // 바닥에서 띄우는 높이(m). 반지하 창은 땅에 붙어 있어야 해서 0
+
+      // 거리별 연출(m) — GPS 오차(4~5m)를 생각해 넉넉하게
+      farRadius: 25,        // 이 안으로 들어오면 비가 내리기 시작
+      midRadius: 15,        // 이 안이면 창에 불이 들어오고 모스 신호음
+      nearRadius: 9,        // 처음 이 안에 들어오면 번개 + 창 안쪽(계단)이 밝아짐
+
+      loadRadius: 150,      // 이 거리(m) 안이면 오브젝트를 세움(빛기둥은 멀리서도 보여야 해서 넉넉히)
+      unloadRadius: 200,    // 이 거리(m) 밖이면 제거
+
+      gpsMinAccuracy: 30,   // 오차가 이 값(m)보다 큰 GPS 값은 무시
+      gpsMinDistance: 2     // 거리(m) 미만 이동은 위치 갱신 안 함
+    };
+
+    // 모스 「기우」 = ㄱ ·−·· / ㅣ ··− / ㅇ −·− / ㅜ ····
+    const MORSE = [".-..", "..-", "-.-", "...."];
+    const ELS = (() => {
+      let pos = 0; const out = [];
+      MORSE.forEach((L, li) => {
+        [...L].forEach((s, si) => { const len = s === "." ? 1 : 3; out.push({ s: pos, len }); pos += len + (si < L.length - 1 ? 1 : 0); });
+        if (li < MORSE.length - 1) pos += 3;
+      });
+      return { total: pos, els: out };
+    })();
+    const MORSE_LOOP = ELS.total + 10;               // 한 번 보내고 10칸 쉼
+    const morseOn = (u) => { const k = ((u % MORSE_LOOP) + MORSE_LOOP) % MORSE_LOOP; return ELS.els.some((e) => k >= e.s && k < e.s + e.len); };
+
+    // 테스트: 주소 뒤에 ?fake=위도,경도 (예: ?fake=36.85007,127.1510528) → GPS 대신 그 위치에 서 있는 것으로
+    const params = new URLSearchParams(location.search);
+    const FAKE = params.get("fake") ? params.get("fake").split(",").map(Number) : null;
+
+    let app = null;
+    let locar = null;
+    let objects = [];
+    const active = new Map();   // id -> 화면에 올라간 오브젝트 정보
+    let user = null;
+    let rawAccuracy = null;
+    let started = false;
+    let starting = false;
+
+    const gltfLoader = new GLTFLoader();
+    const textureLoader = new THREE.TextureLoader();
+
+    // 무거운 파일은 카메라·GPS 권한을 기다리는 동안 미리 받아 둔다(텐트가 늦게 뜨던 문제)
+    const preload = {
+      model: gltfLoader.loadAsync(cfg.modelFile).catch(() => null),
+      image: textureLoader.loadAsync(cfg.imageFile).then((t) => { t.colorSpace = THREE.SRGBColorSpace; return t; }).catch(() => null)
+    };
+
+    const camWorld = new THREE.Vector3();
+    const objWorld = new THREE.Vector3();
+    const clock = new THREE.Clock();
+
+
+    // 유틸
+    function num(v) {
+      if (v === null || v === undefined || v === "") return NaN;
+      return Number(v);
+    }
+
+    function distanceM(lat1, lng1, lat2, lng2) {
+      const R = 6371000, rad = Math.PI / 180;
+      const dLat = (lat2 - lat1) * rad, dLng = (lng2 - lng1) * rad;
+      const a = Math.sin(dLat / 2) ** 2 +
+                Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
+      return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function disposeObject(root) {
+      root.traverse((child) => {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) {
+          const mats = Array.isArray(child.material) ? child.material : [child.material];
+          mats.forEach((m) => {
+            Object.keys(m).forEach((k) => { if (m[k] && m[k].isTexture) m[k].dispose(); });
+            m.dispose();
+          });
+        }
+      });
+    }
+
+    const smooth = (x) => x * x * (3 - 2 * x);
+    const ramp = (d, from, to) => smooth(THREE.MathUtils.clamp((from - d) / (from - to), 0, 1));   // from(멀리)→to(가까이) 0→1
+
+
+    // 상단 표시
+    function renderStatus() {
+      let nearest = null;
+      objects.forEach((o) => { if (o.d !== undefined && (!nearest || o.d < nearest.d)) nearest = o; });
+      const acc = rawAccuracy === null ? "GPS 찾는 중..." : "GPS 오차 " + rawAccuracy.toFixed(1) + "m" + (rawAccuracy > cfg.gpsMinAccuracy ? " (기준 초과)" : "");
+      distEl.innerHTML = (nearest ? "신호까지 " + nearest.d.toFixed(0) + "m" : "위치 확인 중") + "<small>" + acc + "</small>";
+
+      if (!nearest) hintEl.textContent = "";
+      else if (nearest.d > cfg.farRadius) hintEl.textContent = "깜빡이는 빛을 따라가 보세요";
+      else if (nearest.d > cfg.nearRadius) hintEl.textContent = "조금 더 가까이";
+      else hintEl.textContent = "";
+    }
+
+
+    // ───────── 텍스처(코드로 만든 것: 외부 소스 없음) ─────────
+    function canvasTex(w, h, draw) {
+      const c = document.createElement("canvas"); c.width = w; c.height = h;
+      draw(c.getContext("2d"), w, h);
+      const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+    }
+    // 낡은 콘크리트: 얼룩 + 아래쪽 습기 + 빗물 자국
+    const concreteTex = canvasTex(512, 256, (g, w, h) => {
+      g.fillStyle = "#8b8780"; g.fillRect(0, 0, w, h);
+      const img = g.getImageData(0, 0, w, h), d = img.data;
+      for (let i = 0; i < d.length; i += 4) { const n = (Math.random() - .5) * 26; d[i] += n; d[i + 1] += n; d[i + 2] += n; }
+      g.putImageData(img, 0, 0);
+      for (let i = 0; i < 40; i++) {
+        const x = Math.random() * w, y = Math.random() * h, r = 10 + Math.random() * 40;
+        const grd = g.createRadialGradient(x, y, 0, x, y, r); grd.addColorStop(0, "rgba(40,38,34,.18)"); grd.addColorStop(1, "rgba(40,38,34,0)");
+        g.fillStyle = grd; g.fillRect(x - r, y - r, r * 2, r * 2);
+      }
+      for (let i = 0; i < 26; i++) {
+        const x = Math.random() * w, len = 30 + Math.random() * 120;
+        const grd = g.createLinearGradient(0, 0, 0, len); grd.addColorStop(0, "rgba(30,28,25,.28)"); grd.addColorStop(1, "rgba(30,28,25,0)");
+        g.fillStyle = grd; g.fillRect(x, 0, 2 + Math.random() * 4, len);
+      }
+      const damp = g.createLinearGradient(0, h * .55, 0, h); damp.addColorStop(0, "rgba(25,24,22,0)"); damp.addColorStop(1, "rgba(25,24,22,.55)");
+      g.fillStyle = damp; g.fillRect(0, 0, w, h);
+    });
+    const glowTex = canvasTex(128, 128, (g) => {
+      const grd = g.createRadialGradient(64, 64, 2, 64, 64, 63);
+      grd.addColorStop(0, "rgba(255,236,190,1)"); grd.addColorStop(.35, "rgba(242,212,140,.45)"); grd.addColorStop(1, "rgba(242,212,140,0)");
+      g.fillStyle = grd; g.fillRect(0, 0, 128, 128);
+    });
+    // 빗물 맺힌 유리: 물방울 + 흘러내린 자국(투명 배경)
+    const glassTex = canvasTex(512, 256, (g, w, h) => {
+      g.fillStyle = "rgba(150,165,180,.16)"; g.fillRect(0, 0, w, h);
+      for (let i = 0; i < 34; i++) {
+        const x = Math.random() * w, y0 = Math.random() * h * .6, len = 40 + Math.random() * 160;
+        const grd = g.createLinearGradient(0, y0, 0, y0 + len); grd.addColorStop(0, "rgba(235,240,245,0)"); grd.addColorStop(1, "rgba(235,240,245,.5)");
+        g.strokeStyle = grd; g.lineWidth = 1 + Math.random() * 1.5; g.beginPath(); g.moveTo(x, y0);
+        g.bezierCurveTo(x + (Math.random() - .5) * 8, y0 + len * .3, x + (Math.random() - .5) * 8, y0 + len * .7, x + (Math.random() - .5) * 6, y0 + len); g.stroke();
+        g.fillStyle = "rgba(240,244,248,.7)"; g.beginPath(); g.ellipse(x, y0 + len, 2.2, 3, 0, 0, Math.PI * 2); g.fill();
+      }
+      for (let i = 0; i < 420; i++) {
+        const x = Math.random() * w, y = Math.random() * h, r = .6 + Math.random() ** 3 * 3.5;
+        g.fillStyle = "rgba(20,24,28," + (.25 + Math.random() * .2) + ")"; g.beginPath(); g.arc(x + r * .3, y + r * .4, r, 0, Math.PI * 2); g.fill();
+        g.fillStyle = "rgba(235,240,246," + (.35 + Math.random() * .35) + ")"; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+      }
+    });
+    const beamTex = canvasTex(8, 256, (g) => {     // 빛기둥: 아래가 밝고 위로 갈수록 사라짐
+      const grd = g.createLinearGradient(0, 256, 0, 0);
+      grd.addColorStop(0, "rgba(255,232,170,1)"); grd.addColorStop(.25, "rgba(255,226,150,.55)"); grd.addColorStop(1, "rgba(255,226,150,0)");
+      g.fillStyle = grd; g.fillRect(0, 0, 8, 256);
+    });
+
+
+    // ───────── B1 창: 땅에 반쯤 묻힌 집의 벽 한 조각 + 창 너머 지하 계단 ─────────
+    // 벽 앞면이 local +z. 창 안쪽 공간은 벽 뒤(-z)·땅 아래에 있고, 바깥에서는 창으로만 보인다.
+    const WALL = { w: 3.4, h: 1.7, t: 0.25 };
+    const WIN = { w: 1.7, y0: 0.06, h: 0.86 };        // 창: 땅에서 6cm 띄운 턱 ~ 0.86m
+    const ROOM = { w: 3.0, d: 2.8, floor: -2.2, ceil: 1.6 };
+
+    function buildB1(image) {
+      const g = new THREE.Group();
+
+      // 벽(창 구멍 뚫린 판을 두께만큼 밀어냄)
+      const shape = new THREE.Shape();
+      shape.moveTo(-WALL.w / 2, 0); shape.lineTo(WALL.w / 2, 0); shape.lineTo(WALL.w / 2, WALL.h); shape.lineTo(-WALL.w / 2, WALL.h); shape.lineTo(-WALL.w / 2, 0);
+      const hole = new THREE.Path();
+      hole.moveTo(-WIN.w / 2, WIN.y0); hole.lineTo(-WIN.w / 2, WIN.h); hole.lineTo(WIN.w / 2, WIN.h); hole.lineTo(WIN.w / 2, WIN.y0); hole.lineTo(-WIN.w / 2, WIN.y0);
+      shape.holes.push(hole);
+      const wallGeo = new THREE.ExtrudeGeometry(shape, { depth: WALL.t, bevelEnabled: false });
+      // 앞면 UV를 미터 단위로(콘크리트 결 크기 고정)
+      const uv = wallGeo.attributes.uv, pos = wallGeo.attributes.position;
+      for (let i = 0; i < uv.count; i++) uv.setXY(i, (pos.getX(i) + WALL.w / 2) / WALL.w, pos.getY(i) / WALL.h);
+      const wall = new THREE.Mesh(wallGeo, new THREE.MeshStandardMaterial({ map: concreteTex, roughness: .95, metalness: 0 }));
+      wall.position.z = -WALL.t;
+      g.add(wall);
+
+      // 창틀 + 방범창 살
+      const metal = new THREE.MeshStandardMaterial({ color: 0x1c1b19, roughness: .6, metalness: .4 });
+      const ft = 0.05;
+      [[0, WIN.h - ft / 2, WIN.w, ft], [0, WIN.y0 + ft / 2, WIN.w, ft], [-WIN.w / 2 + ft / 2, (WIN.y0 + WIN.h) / 2, ft, WIN.h - WIN.y0], [WIN.w / 2 - ft / 2, (WIN.y0 + WIN.h) / 2, ft, WIN.h - WIN.y0]].forEach(([x, y, w, h]) => {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.06), metal); m.position.set(x, y, -0.03); g.add(m);
+      });
+      for (let i = 1; i < 7; i++) {
+        const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, WIN.h - WIN.y0 - 0.06, 8), metal);
+        bar.position.set(-WIN.w / 2 + (WIN.w / 7) * i, (WIN.y0 + WIN.h) / 2, 0.03); g.add(bar);
+      }
+
+      // 빗물 맺힌 유리(창틀 안쪽)
+      const glass = new THREE.Mesh(new THREE.PlaneGeometry(WIN.w - 0.04, WIN.h - WIN.y0 - 0.04),
+        new THREE.MeshBasicMaterial({ map: glassTex, transparent: true, depthWrite: false }));
+      glass.position.set(0, (WIN.y0 + WIN.h) / 2, -0.11); glass.renderOrder = 2; g.add(glass);
+
+      // 창 안쪽 공간(안쪽 면만 보이는 상자)
+      const x0 = -ROOM.w / 2, x1 = ROOM.w / 2, zF = -WALL.t, zB = -WALL.t - ROOM.d, y0 = ROOM.floor, y1 = ROOM.ceil;
+      const front = new THREE.Color().setRGB(.02, .016, .012, THREE.SRGBColorSpace);
+      const back = new THREE.Color().setRGB(.17, .12, .085, THREE.SRGBColorSpace);
+      function quad(a, b, c, d, ca, cb) {        // a,b = 창 쪽 / c,d = 안쪽
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.Float32BufferAttribute([...a, ...b, ...c, ...a, ...c, ...d], 3));
+        geo.setAttribute("color", new THREE.Float32BufferAttribute([ca, ca, cb, ca, cb, cb].flatMap((k) => [k.r, k.g, k.b]), 3));
+        return new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }));
+      }
+      const room = new THREE.Group();
+      room.add(
+        quad([x0, y0, zF], [x0, y1, zF], [x0, y1, zB], [x0, y0, zB], front, back),
+        quad([x1, y1, zF], [x1, y0, zF], [x1, y0, zB], [x1, y1, zB], front, back),
+        quad([x0, y1, zF], [x1, y1, zF], [x1, y1, zB], [x0, y1, zB], front, back),
+        quad([x1, y0, zF], [x0, y0, zF], [x0, y0, zB], [x1, y0, zB], front, back)
+      );
+      const backWall = new THREE.Mesh(new THREE.PlaneGeometry(ROOM.w, ROOM.ceil - ROOM.floor), new THREE.MeshBasicMaterial({ color: 0x0c0907 }));
+      backWall.position.set(0, (ROOM.ceil + ROOM.floor) / 2, zB); room.add(backWall);
+      // 계단 렌더(이미지): 안쪽 벽에 비율 그대로
+      const stairsMat = new THREE.MeshBasicMaterial({ color: 0x5a5048, toneMapped: false });
+      const sh = ROOM.w * 1080 / 1396;
+      const stairs = new THREE.Mesh(new THREE.PlaneGeometry(ROOM.w, sh), stairsMat);
+      stairs.rotation.x = -0.35;                                  // 위에서 내려다보는 시선과 마주 보게 살짝 눕힘
+      stairs.position.set(0, -0.35, zB + 0.45); room.add(stairs);
+      if (image) { stairsMat.map = image; stairsMat.needsUpdate = true; }
+      // 계단 아래 벽등(신호가 오는 곳)
+      const lamp = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5), new THREE.MeshBasicMaterial({ map: glowTex, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+      const lampV = sh / 2 - 0.528 * sh;                          // 이미지 중심에서 벽등까지(이미지 면 기준)
+      lamp.position.set(-ROOM.w / 2 + 0.443 * ROOM.w, -0.35 + lampV * Math.cos(0.35), zB + 0.45 - lampV * Math.sin(0.35) + 0.02); room.add(lamp);
+      g.add(room);
+
+      // 가림막(색은 안 그리고 깊이만): 상자 바깥면 + 땅 — 창 밖으로 상자가 보이지 않게
+      const occ = new THREE.MeshBasicMaterial({ colorWrite: false });
+      const box = new THREE.Group();
+      const P = (w, h, x, y, z, rx, ry) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), occ); m.position.set(x, y, z); m.rotation.set(rx, ry, 0); m.renderOrder = -1; box.add(m); };
+      P(ROOM.w + .02, ROOM.d, 0, y1 + .01, (zF + zB) / 2, -Math.PI / 2, 0);                  // 윗면(바깥=위)
+      P(ROOM.w + .02, ROOM.ceil - ROOM.floor, 0, (y0 + y1) / 2, zB - .01, 0, Math.PI);       // 뒷면(바깥=뒤)
+      P(ROOM.d, ROOM.ceil - ROOM.floor, x0 - .01, (y0 + y1) / 2, (zF + zB) / 2, 0, -Math.PI / 2); // 왼쪽
+      P(ROOM.d, ROOM.ceil - ROOM.floor, x1 + .01, (y0 + y1) / 2, (zF + zB) / 2, 0, Math.PI / 2);  // 오른쪽
+      // 땅: 상자 자리만 비운 넓은 판(땅 밑으로 내려간 것이 땅 위에 그려지지 않게)
+      const gs = new THREE.Shape(); const B = 30;
+      gs.moveTo(-B, -B); gs.lineTo(B, -B); gs.lineTo(B, B); gs.lineTo(-B, B); gs.lineTo(-B, -B);
+      const gh = new THREE.Path(); gh.moveTo(x0, -zF); gh.lineTo(x1, -zF); gh.lineTo(x1, -zB); gh.lineTo(x0, -zB); gh.lineTo(x0, -zF);
+      gs.holes.push(gh);
+      const ground = new THREE.Mesh(new THREE.ShapeGeometry(gs), occ);
+      ground.rotation.x = -Math.PI / 2; ground.position.y = 0.002; ground.renderOrder = -1;
+      box.add(ground);
+      g.add(box);
+
+      // 창에서 새어 나오는 빛
+      const winGlow = new THREE.Mesh(new THREE.PlaneGeometry(WIN.w * 1.6, WIN.h * 2.2), new THREE.MeshBasicMaterial({ map: glowTex, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+      winGlow.position.set(0, (WIN.y0 + WIN.h) / 2, 0.08); g.add(winGlow);
+      const winLight = new THREE.PointLight(0xffc477, 0, 6, 1.5); winLight.position.set(0, 0.5, 0.6); g.add(winLight);
+
+      return { group: g, lamp, winGlow, winLight, stairsMat };
+    }
+
+    // 하늘로 올라가는 빛기둥(멀리서 길잡이)
+    function buildBeacon() {
+      const g = new THREE.Group();
+      const mk = (r, op) => new THREE.Mesh(new THREE.CylinderGeometry(r, r, 60, 16, 1, true),
+        new THREE.MeshBasicMaterial({ map: beamTex, transparent: true, opacity: op, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+      const core = mk(0.08, 0.9), halo = mk(0.45, 0.25);
+      [core, halo].forEach((m) => { m.position.y = 30; g.add(m); });
+      return { group: g, core, halo };
+    }
+
+    // 비(그 자리 주변에만)
+    function buildRain() {
+      const N = 900, R = 7, H = 9, pos = new Float32Array(N * 6), vel = new Float32Array(N);
+      const seed = (i, anyY) => {
+        const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * R;
+        const x = Math.cos(a) * r, z = Math.sin(a) * r, y = anyY ? Math.random() * H : H + Math.random();
+        pos.set([x, y, z, x - 0.03, y - 0.28, z], i * 6); vel[i] = 7 + Math.random() * 3;
+      };
+      for (let i = 0; i < N; i++) seed(i, true);
+      const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      const mat = new THREE.LineBasicMaterial({ color: 0xcfd6e0, transparent: true, opacity: 0, depthWrite: false });
+      const lines = new THREE.LineSegments(geo, mat); lines.frustumCulled = false;
+      return {
+        lines, mat,
+        update(dt) {
+          for (let i = 0; i < N; i++) {
+            const k = i * 6, dy = vel[i] * dt;
+            pos[k + 1] -= dy; pos[k + 4] -= dy; pos[k] -= dy * 0.1; pos[k + 3] -= dy * 0.1;
+            if (pos[k + 4] < 0) seed(i, false);
+          }
+          geo.attributes.position.needsUpdate = true;
+        }
+      };
+    }
+
+
+    // ───────── 소리: 빗소리·천둥(직접 만든 파일) + 모스 신호음(웹 오디오 합성) ─────────
+    let soundEnabled = false, actx = null, beepGain = null, beepOsc = null;
+    const rainAudio = new Audio(cfg.rainFile); rainAudio.loop = true; rainAudio.volume = 0;
+    const thunderAudio = new Audio(cfg.thunderFile);
+    function ensureAudio() {
+      if (!actx) {
+        const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+        actx = new C();
+        beepOsc = actx.createOscillator(); beepOsc.type = "sine"; beepOsc.frequency.value = 1046.5;
+        beepGain = actx.createGain(); beepGain.gain.value = 0;
+        beepOsc.connect(beepGain).connect(actx.destination); beepOsc.start();
+      }
+      if (actx.state === "suspended") actx.resume();
+    }
+    soundButton.addEventListener("click", () => {
+      soundEnabled = !soundEnabled;
+      soundButton.textContent = soundEnabled ? "소리 끄기" : "소리 켜기";
+      soundButton.classList.toggle("on", soundEnabled);
+      if (soundEnabled) { ensureAudio(); rainAudio.play().catch(() => {}); }
+      else { rainAudio.pause(); if (beepGain) beepGain.gain.value = 0; }
+    });
+
+
+    // ───────── 오브젝트 세우기 ─────────
+    function addEntry(o) {
+      const root = new THREE.Group();
+      const content = new THREE.Group();
+      content.position.y = -cfg.eyeHeight + o.lift;
+      root.add(content);
+
+      const stage = new THREE.Group();      // 처음 세울 때 사람 쪽을 보게 한 번만 돌려 둠(그 뒤로는 고정 → 걸으면 창 안이 입체로 보임)
+      content.add(stage);
+
+      const entry = { o, root, content, stage, faced: false, disposed: false, revealed: false, revealT: -1, tent: null, tentMats: [], fail: { model: false, image: false } };
+
+      entry.beacon = buildBeacon(); stage.add(entry.beacon.group);
+      entry.beacon.group.position.set(0, ROOM.ceil + 0.03, -WALL.t - ROOM.d / 2);   // 벽 뒤, 숨은 방 바로 위에서 하늘로
+      entry.rain = buildRain(); content.add(entry.rain.lines);
+
+      preload.image.then((img) => {
+        if (entry.disposed) return;
+        if (!img) entry.fail.image = true;
+        entry.b1 = buildB1(img); stage.add(entry.b1.group);
+      });
+
+      preload.model.then((gltf) => {
+        if (entry.disposed) return;
+        if (!gltf) { entry.fail.model = true; return; }
+        const model = gltf.scene.clone(true);
+        const box = new THREE.Box3().setFromObject(model);
+        const size = new THREE.Vector3(), center = new THREE.Vector3();
+        box.getSize(size); box.getCenter(center);
+        const maxDimension = Math.max(size.x, size.y, size.z);
+        if (!Number.isFinite(maxDimension) || maxDimension <= 0) { entry.fail.model = true; return; }
+        model.position.set(-center.x, -box.min.y, -center.z);
+        const fit = new THREE.Group();
+        fit.scale.setScalar(o.modelSize / maxDimension);
+        fit.position.set(-3.6, 0, 1.4);       // 창 왼쪽 앞, 창 쪽을 바라봄(신호를 받는 쪽)
+        fit.rotation.y = 0.9;
+        fit.add(model);
+        model.traverse((c) => { if (c.isMesh) { c.material = c.material.clone(); c.material.emissive = new THREE.Color(0xffb35c); c.material.emissiveIntensity = 0; entry.tentMats.push(c.material); } });
+        stage.add(fit);
+        entry.tent = fit;
+      });
+
+      locar.add(root, o.lng, o.lat, 0);
+      active.set(o.id, entry);
+    }
+
+    function removeEntry(id) {
+      const e = active.get(id);
+      if (!e) return;
+      e.disposed = true;
+      app.scene.remove(e.root);
+      disposeObject(e.root);
+      active.delete(id);
+    }
+
+    function refresh() {
+      if (!user) return;
+      objects.forEach((o) => {
+        o.d = distanceM(user.lat, user.lng, o.lat, o.lng);
+        if (active.has(o.id)) { if (o.d > cfg.unloadRadius) removeEntry(o.id); }
+        else if (o.d <= cfg.loadRadius) addEntry(o);
+      });
+      renderStatus();
+    }
+
+
+    // ───────── 매 프레임: 거리에 따라 연출 ─────────
+    let flashT = -9;
+    function animate() {
+      const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+      active.forEach((e) => {
+        const d = e.o.d ?? 999;
+        e.root.getWorldPosition(objWorld);
+
+        // 처음 한 번: 벽 앞면이 사람 쪽을 보게
+        if (!e.faced) { e.stage.rotation.y = Math.atan2(camWorld.x - objWorld.x, camWorld.z - objWorld.z); e.faced = true; }
+
+        // 빛기둥: 멀리서 모스로 깜빡이고, 가까워지면 옅어짐. 멀수록 굵게(화면에서 보이도록)
+        const blink = morseOn(t / 0.22) ? 1 : 0.18;
+        const farVis = 1 - ramp(d, cfg.midRadius, 5);                  // 5m 안에서는 완전히 사라짐
+        e.beacon.core.material.opacity = 0.9 * blink * farVis;
+        e.beacon.halo.material.opacity = 0.25 * blink * farVis;
+        const thick = Math.max(1, d / 10);
+        e.beacon.group.scale.set(thick, 1, thick);
+
+        // 비: farRadius부터
+        const rainK = ramp(d, cfg.farRadius, cfg.midRadius);
+        e.rain.mat.opacity = 0.42 * rainK;
+        if (rainK > 0) e.rain.update(dt);
+        if (soundEnabled) rainAudio.volume = 0.5 * Math.max(rainK, 0.15);
+
+        // 창·벽등·텐트: midRadius부터 신호
+        const midK = ramp(d, cfg.midRadius, cfg.nearRadius);
+        const sig = morseOn(t / 0.14) ? 1 : 0;
+        if (e.b1) {
+          const nearK = ramp(d, cfg.nearRadius, 3);                    // 아주 가까우면 번짐을 줄여 창 안(계단)이 보이게
+          e.b1.winGlow.material.opacity = ((0.15 + 0.6 * sig) * midK + (e.revealed ? 0.2 : 0)) * (1 - 0.75 * nearK);
+          e.b1.winLight.intensity = (0.6 + 2.0 * sig) * midK;
+          e.b1.lamp.material.opacity = e.revealed ? 0.35 + 0.65 * sig : 0;
+          // 창 안: 처음 nearRadius에 들어오면 번개와 함께 밝아짐
+          const rk = e.revealed ? THREE.MathUtils.clamp((t - e.revealT) / 1.2, 0, 1) : 0;
+          const k = 0.12 + 1.5 * rk + (e.revealed ? 0.25 * sig : 0);   // 열리면 어두운 렌더를 1.5배로 밝게 + 신호에 맞춰 일렁임
+          e.b1.stairsMat.color.setRGB(k, k * 0.96, k * 0.92);
+        }
+        e.tentMats.forEach((m) => { m.emissiveIntensity = (0.08 + 0.22 * sig) * midK; });
+        if (soundEnabled && beepGain && actx) beepGain.gain.setTargetAtTime(sig * 0.12 * midK, actx.currentTime, 0.006);
+
+        if (!e.revealed && d <= cfg.nearRadius && e.b1) {
+          e.revealed = true; e.revealT = t; flashT = t;
+          if (soundEnabled) { thunderAudio.currentTime = 0; thunderAudio.play().catch(() => {}); }
+        }
+      });
+      // 번개 섬광
+      const x = t - flashT;
+      flashEl.style.opacity = x < 0 || x > 0.65 ? 0 : (x < 0.05 ? x / 0.05 * .85 : x < 0.2 ? .85 - (x - .05) / .15 * .75 : x < 0.27 ? .1 + (x - .2) / .07 * .5 : .6 * (1 - (x - .27) / .38)).toFixed(3);
+    }
+
+
+    // 이 페이지의 오브젝트 1개 준비 (위치는 위쪽 OBJECT_LAT, OBJECT_LNG)
+    function setupObject() {
+      const lat = num(OBJECT_LAT), lng = num(OBJECT_LNG);
+      if (!isFinite(lat) || !isFinite(lng)) throw new Error("index.html 위쪽의 OBJECT_LAT, OBJECT_LNG 에 좌표를 넣어 주세요");
+      objects = [{ id: 1, lat, lng, lift: cfg.lift, modelSize: cfg.modelSize }];
+    }
+
+
+    // 카메라 + GPS 시작
+    async function startAR() {
+      if (started || starting) return;
+      starting = true;
+      distEl.firstChild.textContent = "카메라 권한 확인 중...";
+      startButton.style.display = "none";
+
+      try {
+        if (!("geolocation" in navigator) && !FAKE) throw new Error("이 브라우저는 위치 기능을 지원하지 않습니다");
+        setupObject();
+
+        app = new LocAR.App({
+          cameraOptions: { hFov: 80, near: 0.1, far: 1000 },
+          gpsOptions: { gpsMinAccuracy: cfg.gpsMinAccuracy, gpsMinDistance: cfg.gpsMinDistance },
+          deviceOrientationOptions: { enabled: !FAKE, enablePermissionDialog: true }
+        });
+
+        // 조명
+        app.scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.5));
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 2);
+        directionalLight.position.set(1, 2, 3);
+        app.scene.add(directionalLight);
+
+        app.scene.onBeforeRender = (renderer, scene, camera) => {
+          camera.getWorldPosition(camWorld);
+          animate();
+        };
+
+        locar = await app.start();
+
+        locar.on("gpsupdate", (ev) => {
+          const c = ev.position.coords;
+          user = { lat: c.latitude, lng: c.longitude, acc: c.accuracy };
+          refresh();
+        });
+        locar.on("gpserror", (e) => { distEl.firstChild.textContent = "위치 오류: " + (e.message || e.code); });
+
+        if (FAKE) {
+          rawAccuracy = 3;
+          locar.fakeGps(FAKE[1], FAKE[0], null, 3);
+          app.camera.rotation.order = "YXZ";
+          if (params.get("yaw")) app.camera.rotation.y = THREE.MathUtils.degToRad(Number(params.get("yaw")));
+          if (params.get("pitch")) app.camera.rotation.x = THREE.MathUtils.degToRad(Number(params.get("pitch")));
+        } else {
+          await locar.startGps();
+          // 필터 전 GPS 오차 (LocAR 는 기준을 통과한 값만 알려주므로 따로 받음)
+          navigator.geolocation.watchPosition(
+            (pos) => { rawAccuracy = pos.coords.accuracy; renderStatus(); },
+            () => {},
+            { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 }
+          );
+        }
+
+        started = true;
+        starting = false;
+        renderStatus();
+      } catch (error) {
+        console.error("AR 시작 오류:", error);
+        starting = false;
+        distEl.firstChild.textContent = (error && (error.message || error.code)) || "카메라를 시작할 수 없습니다";
+        startButton.style.display = "block";
+      }
+    }
+
+    startAR();
+
+    // 실패했을 때 다시 시작
+    startButton.addEventListener("click", () => location.reload());
+
+    // 초기화
+    document.getElementById("reset").addEventListener("click", () => location.reload());
+
+    // 시험용(헤드리스 점검)
+    window.__gps = {
+      get d() { const o = objects[0]; return o ? o.d : null; },
+      get ready() { const e = active.get(1); return !!(e && e.b1 && e.tent); },
+      setFake(lat, lng) { locar.fakeGps(lng, lat, null, 3); },
+      look(yaw, pitch) { app.camera.rotation.set(THREE.MathUtils.degToRad(pitch), THREE.MathUtils.degToRad(yaw), 0, "YXZ"); }
+    };
+
+  </script>
+</body>
+</html>
