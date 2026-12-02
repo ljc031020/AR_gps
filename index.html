@@ -8,7 +8,7 @@
   <script type="importmap">
   {
     "imports": {
-      "three": "https://unpkg.com/three@0.181.0/build/three.module.js",
+      "three": "https://unpkg.com/three@0.181.0/build/three.module.min.js",
       "three/addons/": "https://unpkg.com/three@0.181.0/examples/jsm/",
       "locar": "https://unpkg.com/locar@0.2.12/dist/locar.es.js"
     }
@@ -43,6 +43,7 @@
       pointer-events: none; transition: opacity .6s;
     }
 
+    #scrim { position: fixed; top: 0; left: 0; right: 0; height: 120px; z-index: 1999; pointer-events: none; background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0)); }
     #flash { position: fixed; inset: 0; z-index: 1500; background: #f4f7ff; opacity: 0; pointer-events: none; }
 
     #startButton {
@@ -55,7 +56,7 @@
       display: flex; justify-content: center; gap: 12px;
     }
     #controls button {
-      padding: 10px 16px; border: 1px solid rgba(236,232,223,.5); border-radius: 20px;
+      min-height: 44px; padding: 10px 18px; border: 1px solid rgba(236,232,223,.5); border-radius: 20px;
       background: rgba(0,0,0,.55); color: #ECE8DF; font-size: 13px; white-space: nowrap; touch-action: manipulation;
     }
     #controls button.on { background: #ECE8DF; color: #141414; }
@@ -64,6 +65,7 @@
 
 <body>
 
+  <div id="scrim"></div>
   <div id="hud">
     <div id="title"><b>B1</b>신호</div>
     <div id="dist">AR 준비 중...<small></small></div>
@@ -97,7 +99,7 @@
 
     // 설정 제일중요!!!!!!!
     const cfg = {
-      modelFile: "./media/tent.glb",   // 텐트(직접 모델링, 최적화본 120KB)
+      modelFile: "./media/tent.glb",   // 텐트(직접 모델링, 최적화본 119KB)
       imageFile: "./media/stairs.jpg", // 창 너머 계단(직접 렌더)
       rainFile: "./media/rain.mp3",    // 빗소리(직접 합성)
       thunderFile: "./media/thunder.mp3",
@@ -118,8 +120,9 @@
       gpsMinDistance: 2     // 거리(m) 미만 이동은 위치 갱신 안 함
     };
 
-    // 모스 「기우」 = ㄱ ·−·· / ㅣ ··− / ㅇ −·− / ㅜ ····
-    const MORSE = [".-..", "..-", "-.-", "...."];
+    // 신호: 비 오는 밤, 벙커의 근세가 계단 조명 스위치로 보내는 구조 요청 → 국제 조난 신호 SOS(··· −−− ···)로 표현
+    // (영화 속 실제 문구를 옮긴 것이 아님. 그날 밤 이 신호를 알아본 사람은 마당 텐트의 다송뿐)
+    const MORSE = ["...", "---", "..."];
     const ELS = (() => {
       let pos = 0; const out = [];
       MORSE.forEach((L, li) => {
@@ -128,10 +131,11 @@
       });
       return { total: pos, els: out };
     })();
+    const SIG_UNIT = 0.16;                          // 점 하나 길이(초) — 빛기둥·창·벽등·신호음이 모두 같은 박자
     const MORSE_LOOP = ELS.total + 10;               // 한 번 보내고 10칸 쉼
     const morseOn = (u) => { const k = ((u % MORSE_LOOP) + MORSE_LOOP) % MORSE_LOOP; return ELS.els.some((e) => k >= e.s && k < e.s + e.len); };
 
-    // 테스트: 주소 뒤에 ?fake=위도,경도 (예: ?fake=36.85007,127.1510528) → GPS 대신 그 위치에 서 있는 것으로
+    // 테스트: 주소 뒤에 ?fake=위도,경도 (예: ?fake=36.85006,127.1510528 = 남쪽 약 10m) → GPS 대신 그 위치에 서 있는 것으로
     const params = new URLSearchParams(location.search);
     const FAKE = params.get("fake") ? params.get("fake").split(",").map(Number) : null;
 
@@ -155,6 +159,7 @@
 
     const camWorld = new THREE.Vector3();
     const objWorld = new THREE.Vector3();
+    const camLocal = new THREE.Vector3();
     const clock = new THREE.Clock();
 
 
@@ -197,9 +202,10 @@
       distEl.innerHTML = (nearest ? "신호까지 " + nearest.d.toFixed(0) + "m" : "위치 확인 중") + "<small>" + acc + "</small>";
 
       if (!nearest) hintEl.textContent = "";
+      else if (nearest.d > cfg.loadRadius) hintEl.textContent = "신호 쪽으로 걸어가 주세요 (" + cfg.loadRadius + "m 안에서 보여요)";
       else if (nearest.d > cfg.farRadius) hintEl.textContent = "깜빡이는 빛을 따라가 보세요";
       else if (nearest.d > cfg.nearRadius) hintEl.textContent = "조금 더 가까이";
-      else hintEl.textContent = "";
+      else hintEl.textContent = "폰을 살짝 숙여 창 안을 보세요";
     }
 
 
@@ -209,24 +215,31 @@
       draw(c.getContext("2d"), w, h);
       const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
     }
-    // 낡은 콘크리트: 얼룩 + 아래쪽 습기 + 빗물 자국
-    const concreteTex = canvasTex(512, 256, (g, w, h) => {
-      g.fillStyle = "#8b8780"; g.fillRect(0, 0, w, h);
+    // 노출콘크리트(박 사장 집 쪽): 거푸집 판 줄눈 + 폼타이 구멍 + 비에 젖은 옅은 자국. 512px = 벽 가로 3.4m
+    const concreteTex = canvasTex(1024, 512, (g, w, h) => {
+      const pxm = w / 3.4;                                   // 1m당 픽셀
+      g.fillStyle = "#a3a09a"; g.fillRect(0, 0, w, h);
       const img = g.getImageData(0, 0, w, h), d = img.data;
-      for (let i = 0; i < d.length; i += 4) { const n = (Math.random() - .5) * 26; d[i] += n; d[i + 1] += n; d[i + 2] += n; }
+      for (let i = 0; i < d.length; i += 4) { const n = (Math.random() - .5) * 14; d[i] += n; d[i + 1] += n; d[i + 2] += n; }
       g.putImageData(img, 0, 0);
-      for (let i = 0; i < 40; i++) {
-        const x = Math.random() * w, y = Math.random() * h, r = 10 + Math.random() * 40;
-        const grd = g.createRadialGradient(x, y, 0, x, y, r); grd.addColorStop(0, "rgba(40,38,34,.18)"); grd.addColorStop(1, "rgba(40,38,34,0)");
-        g.fillStyle = grd; g.fillRect(x - r, y - r, r * 2, r * 2);
+      const pw = 1.2 * pxm, ph = 0.6 * pxm;                  // 거푸집 판 1200×600
+      for (let row = 0; row * ph < h; row++) {
+        for (let col = -1; col * pw < w; col++) {
+          const x0 = col * pw + (row % 2 ? pw / 2 : 0), y0 = h - (row + 1) * ph;   // 아래(땅)부터 쌓음
+          g.fillStyle = "rgba(255,255,255," + (Math.random() * .05) + ")"; g.fillRect(x0, y0, pw, ph);   // 판마다 미세한 톤 차
+          g.strokeStyle = "rgba(60,58,54,.35)"; g.lineWidth = 1.5; g.strokeRect(x0, y0, pw, ph);
+          for (const fx of [.25, .75]) for (const fy of [.5]) {                 // 폼타이 구멍
+            const cx = x0 + pw * fx, cy = y0 + ph * fy;
+            g.fillStyle = "rgba(50,48,45,.55)"; g.beginPath(); g.arc(cx, cy, 4.5, 0, Math.PI * 2); g.fill();
+            g.fillStyle = "rgba(255,255,255,.25)"; g.beginPath(); g.arc(cx - 1, cy - 1, 2.2, 0, Math.PI * 2); g.fill();
+          }
+        }
       }
-      for (let i = 0; i < 26; i++) {
-        const x = Math.random() * w, len = 30 + Math.random() * 120;
-        const grd = g.createLinearGradient(0, 0, 0, len); grd.addColorStop(0, "rgba(30,28,25,.28)"); grd.addColorStop(1, "rgba(30,28,25,0)");
-        g.fillStyle = grd; g.fillRect(x, 0, 2 + Math.random() * 4, len);
+      for (let i = 0; i < 18; i++) {                         // 위에서 흘러내린 빗물 자국(옅게)
+        const x = Math.random() * w, len = 40 + Math.random() * 160;
+        const grd = g.createLinearGradient(0, 0, 0, len); grd.addColorStop(0, "rgba(40,40,38,.16)"); grd.addColorStop(1, "rgba(40,40,38,0)");
+        g.fillStyle = grd; g.fillRect(x, 0, 2 + Math.random() * 3, len);
       }
-      const damp = g.createLinearGradient(0, h * .55, 0, h); damp.addColorStop(0, "rgba(25,24,22,0)"); damp.addColorStop(1, "rgba(25,24,22,.55)");
-      g.fillStyle = damp; g.fillRect(0, 0, w, h);
     });
     const glowTex = canvasTex(128, 128, (g) => {
       const grd = g.createRadialGradient(64, 64, 2, 64, 64, 63);
@@ -256,10 +269,10 @@
     });
 
 
-    // ───────── B1 창: 땅에 반쯤 묻힌 집의 벽 한 조각 + 창 너머 지하 계단 ─────────
+    // ───────── B1 창: 박 사장 집 노출콘크리트 벽 한 조각 + 땅에 붙은 창 너머 지하 계단 ─────────
     // 벽 앞면이 local +z. 창 안쪽 공간은 벽 뒤(-z)·땅 아래에 있고, 바깥에서는 창으로만 보인다.
     const WALL = { w: 3.4, h: 1.7, t: 0.25 };
-    const WIN = { w: 1.7, y0: 0.06, h: 0.86 };        // 창: 땅에서 6cm 띄운 턱 ~ 0.86m
+    const WIN = { w: 2.2, y0: 0.06, h: 0.7 };         // 땅에 붙은 가로로 긴 창: 6cm 턱 ~ 0.7m (지하 계단에 빛을 들이는 창)
     const ROOM = { w: 3.0, d: 2.8, floor: -2.2, ceil: 1.6 };
 
     function buildB1(image) {
@@ -279,19 +292,21 @@
       wall.position.z = -WALL.t;
       g.add(wall);
 
-      // 창틀 + 방범창 살
-      const metal = new THREE.MeshStandardMaterial({ color: 0x1c1b19, roughness: .6, metalness: .4 });
-      const ft = 0.05;
+      // 가는 검은 창틀 + 가운데 세로 멀리언(방범창 없음: 반지하가 아니라 박 사장 집의 지하 계단 창)
+      const metal = new THREE.MeshStandardMaterial({ color: 0x161616, roughness: .45, metalness: .6 });
+      const ft = 0.035;
       [[0, WIN.h - ft / 2, WIN.w, ft], [0, WIN.y0 + ft / 2, WIN.w, ft], [-WIN.w / 2 + ft / 2, (WIN.y0 + WIN.h) / 2, ft, WIN.h - WIN.y0], [WIN.w / 2 - ft / 2, (WIN.y0 + WIN.h) / 2, ft, WIN.h - WIN.y0]].forEach(([x, y, w, h]) => {
-        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.06), metal); m.position.set(x, y, -0.03); g.add(m);
+        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.06), metal); m.position.set(x, y, -0.1); g.add(m);
       });
-      for (let i = 1; i < 7; i++) {
-        const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, WIN.h - WIN.y0 - 0.06, 8), metal);
-        bar.position.set(-WIN.w / 2 + (WIN.w / 7) * i, (WIN.y0 + WIN.h) / 2, 0.03); g.add(bar);
-      }
+      const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.03, WIN.h - WIN.y0, 0.05), metal);
+      mullion.position.set(0, (WIN.y0 + WIN.h) / 2, -0.1); g.add(mullion);
+      // 벽 위 얇게 튀어나온 슬래브 모서리(현대 주택의 수평선)
+      const slab = new THREE.Mesh(new THREE.BoxGeometry(WALL.w + 0.3, 0.14, WALL.t + 0.35),
+        new THREE.MeshStandardMaterial({ color: 0xa29f99, roughness: .9, metalness: 0 }));
+      slab.position.set(0, WALL.h + 0.07, -WALL.t / 2 + 0.175); g.add(slab);
 
       // 빗물 맺힌 유리(창틀 안쪽)
-      const glass = new THREE.Mesh(new THREE.PlaneGeometry(WIN.w - 0.04, WIN.h - WIN.y0 - 0.04),
+      const glass = new THREE.Mesh(new THREE.PlaneGeometry(WIN.w - 0.03, WIN.h - WIN.y0 - 0.03),
         new THREE.MeshBasicMaterial({ map: glassTex, transparent: true, depthWrite: false }));
       glass.position.set(0, (WIN.y0 + WIN.h) / 2, -0.11); glass.renderOrder = 2; g.add(glass);
 
@@ -321,7 +336,7 @@
       stairs.rotation.x = -0.35;                                  // 위에서 내려다보는 시선과 마주 보게 살짝 눕힘
       stairs.position.set(0, -0.35, zB + 0.45); room.add(stairs);
       if (image) { stairsMat.map = image; stairsMat.needsUpdate = true; }
-      // 계단 아래 벽등(신호가 오는 곳)
+      // 계단 벽등: 근세가 스위치로 깜빡이는 바로 그 조명
       const lamp = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5), new THREE.MeshBasicMaterial({ map: glowTex, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
       const lampV = sh / 2 - 0.528 * sh;                          // 이미지 중심에서 벽등까지(이미지 면 기준)
       lamp.position.set(-ROOM.w / 2 + 0.443 * ROOM.w, -0.35 + lampV * Math.cos(0.35), zB + 0.45 - lampV * Math.sin(0.35) + 0.02); room.add(lamp);
@@ -350,7 +365,7 @@
       winGlow.position.set(0, (WIN.y0 + WIN.h) / 2, 0.08); g.add(winGlow);
       const winLight = new THREE.PointLight(0xffc477, 0, 6, 1.5); winLight.position.set(0, 0.5, 0.6); g.add(winLight);
 
-      return { group: g, lamp, winGlow, winLight, stairsMat };
+      return { group: g, room, lamp, winGlow, winLight, stairsMat };
     }
 
     // 하늘로 올라가는 빛기둥(멀리서 길잡이)
@@ -359,21 +374,26 @@
       const mk = (r, op) => new THREE.Mesh(new THREE.CylinderGeometry(r, r, 60, 16, 1, true),
         new THREE.MeshBasicMaterial({ map: beamTex, transparent: true, opacity: op, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
       const core = mk(0.08, 0.9), halo = mk(0.45, 0.25);
-      [core, halo].forEach((m) => { m.position.y = 30; g.add(m); });
-      return { group: g, core, halo };
+      // 낮 하늘에선 더하기 빛이 묻히므로, 진한 주황 심을 일반 섞기로 한 겹 더(밤엔 더하기 빛이 주인공)
+      const solid = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 60, 12, 1, true),
+        new THREE.MeshBasicMaterial({ color: 0xe8862e, transparent: true, opacity: 0.8, depthWrite: false }));
+      [core, halo, solid].forEach((m) => { m.position.y = 30; g.add(m); });
+      return { group: g, core, halo, solid };
     }
 
     // 비(그 자리 주변에만)
     function buildRain() {
       const N = 900, R = 7, H = 9, pos = new Float32Array(N * 6), vel = new Float32Array(N);
       const seed = (i, anyY) => {
-        const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * R;
-        const x = Math.cos(a) * r, z = Math.sin(a) * r, y = anyY ? Math.random() * H : H + Math.random();
+        let x, z;
+        do { const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * R; x = Math.cos(a) * r; z = Math.sin(a) * r; }
+        while (Math.abs(x) < ROOM.w / 2 + 0.1 && z < 0.05 && z > -WALL.t - ROOM.d - 0.1);   // 벽 뒤 숨은 방 자리는 빼기
+        const y = anyY ? Math.random() * H : H + Math.random();
         pos.set([x, y, z, x - 0.03, y - 0.28, z], i * 6); vel[i] = 7 + Math.random() * 3;
       };
       for (let i = 0; i < N; i++) seed(i, true);
       const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-      const mat = new THREE.LineBasicMaterial({ color: 0xcfd6e0, transparent: true, opacity: 0, depthWrite: false });
+      const mat = new THREE.LineBasicMaterial({ color: 0x959fab, transparent: true, opacity: 0, depthWrite: false });
       const lines = new THREE.LineSegments(geo, mat); lines.frustumCulled = false;
       return {
         lines, mat,
@@ -390,25 +410,33 @@
 
 
     // ───────── 소리: 빗소리·천둥(직접 만든 파일) + 모스 신호음(웹 오디오 합성) ─────────
-    let soundEnabled = false, actx = null, beepGain = null, beepOsc = null;
-    const rainAudio = new Audio(cfg.rainFile); rainAudio.loop = true; rainAudio.volume = 0;
-    const thunderAudio = new Audio(cfg.thunderFile);
-    function ensureAudio() {
-      if (!actx) {
-        const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
-        actx = new C();
-        beepOsc = actx.createOscillator(); beepOsc.type = "sine"; beepOsc.frequency.value = 1046.5;
-        beepGain = actx.createGain(); beepGain.gain.value = 0;
-        beepOsc.connect(beepGain).connect(actx.destination); beepOsc.start();
-      }
-      if (actx.state === "suspended") actx.resume();
+    // 모든 소리를 웹 오디오 하나로: 아이폰 사파리는 <audio>의 볼륨을 코드로 못 바꾸고, 터치 밖에서 새 소리를 막기 때문
+    let soundEnabled = false, actx = null, beepGain = null, rainGain = null, thunderBuf = null;
+    const audioFiles = { rain: fetch(cfg.rainFile).then((r) => r.arrayBuffer()), thunder: fetch(cfg.thunderFile).then((r) => r.arrayBuffer()) };
+    function initAudio() {                                   // 반드시 버튼 터치 안에서 처음 부른다
+      const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+      if (navigator.audioSession) navigator.audioSession.type = "playback";   // 아이폰 무음 스위치가 켜져 있어도 들리게(지원 기기만)
+      actx = new C();
+      const osc = actx.createOscillator(); osc.type = "sine"; osc.frequency.value = 1046.5;
+      beepGain = actx.createGain(); beepGain.gain.value = 0;
+      osc.connect(beepGain).connect(actx.destination); osc.start();
+      rainGain = actx.createGain(); rainGain.gain.value = 0; rainGain.connect(actx.destination);
+      audioFiles.rain.then((b) => actx.decodeAudioData(b)).then((buf) => {
+        const src = actx.createBufferSource(); src.buffer = buf; src.loop = true; src.connect(rainGain); src.start();
+      }).catch(() => {});
+      audioFiles.thunder.then((b) => actx.decodeAudioData(b)).then((buf) => { thunderBuf = buf; }).catch(() => {});
+    }
+    function playThunder() {
+      if (!soundEnabled || !actx || !thunderBuf) return;
+      const src = actx.createBufferSource(); src.buffer = thunderBuf; src.connect(actx.destination); src.start();
     }
     soundButton.addEventListener("click", () => {
       soundEnabled = !soundEnabled;
       soundButton.textContent = soundEnabled ? "소리 끄기" : "소리 켜기";
       soundButton.classList.toggle("on", soundEnabled);
-      if (soundEnabled) { ensureAudio(); rainAudio.play().catch(() => {}); }
-      else { rainAudio.pause(); if (beepGain) beepGain.gain.value = 0; }
+      if (!actx) initAudio();
+      if (!actx) return;
+      if (soundEnabled) actx.resume(); else actx.suspend();
     });
 
 
@@ -426,7 +454,7 @@
 
       entry.beacon = buildBeacon(); stage.add(entry.beacon.group);
       entry.beacon.group.position.set(0, ROOM.ceil + 0.03, -WALL.t - ROOM.d / 2);   // 벽 뒤, 숨은 방 바로 위에서 하늘로
-      entry.rain = buildRain(); content.add(entry.rain.lines);
+      entry.rain = buildRain(); stage.add(entry.rain.lines);
 
       preload.image.then((img) => {
         if (entry.disposed) return;
@@ -446,7 +474,7 @@
         model.position.set(-center.x, -box.min.y, -center.z);
         const fit = new THREE.Group();
         fit.scale.setScalar(o.modelSize / maxDimension);
-        fit.position.set(-3.6, 0, 1.4);       // 창 왼쪽 앞, 창 쪽을 바라봄(신호를 받는 쪽)
+        fit.position.set(-3.6, 0, 1.4);       // 다송의 텐트: 창 왼쪽 앞에서 창을 바라봄(그날 밤 신호를 알아본 유일한 사람)
         fit.rotation.y = 0.9;
         fit.add(model);
         model.traverse((c) => { if (c.isMesh) { c.material = c.material.clone(); c.material.emissive = new THREE.Color(0xffb35c); c.material.emissiveIntensity = 0; entry.tentMats.push(c.material); } });
@@ -487,25 +515,28 @@
         e.root.getWorldPosition(objWorld);
 
         // 처음 한 번: 벽 앞면이 사람 쪽을 보게
-        if (!e.faced) { e.stage.rotation.y = Math.atan2(camWorld.x - objWorld.x, camWorld.z - objWorld.z); e.faced = true; }
+        if (!e.faced) { e.stage.rotation.y = Math.atan2(camWorld.x - objWorld.x, camWorld.z - objWorld.z); e.faced = true; e.stage.updateMatrixWorld(true); }
+        // GPS가 튀어 벽 앞면 30cm 안이나 벽 뒤로 넘어가면 숨은 방을 끈다(화면이 방 안쪽 갈색으로 덮이지 않게)
+        if (e.b1) { e.stage.worldToLocal(camLocal.copy(camWorld)); e.b1.room.visible = camLocal.z > 0.3; }
 
         // 빛기둥: 멀리서 모스로 깜빡이고, 가까워지면 옅어짐. 멀수록 굵게(화면에서 보이도록)
-        const blink = morseOn(t / 0.22) ? 1 : 0.18;
+        const sig = morseOn(t / SIG_UNIT) ? 1 : 0;
+        const blink = sig ? 1 : 0.18;
         const farVis = 1 - ramp(d, cfg.midRadius, 5);                  // 5m 안에서는 완전히 사라짐
         e.beacon.core.material.opacity = 0.9 * blink * farVis;
         e.beacon.halo.material.opacity = 0.25 * blink * farVis;
+        e.beacon.solid.material.opacity = 0.8 * sig * farVis;
         const thick = Math.max(1, d / 10);
         e.beacon.group.scale.set(thick, 1, thick);
 
         // 비: farRadius부터
         const rainK = ramp(d, cfg.farRadius, cfg.midRadius);
-        e.rain.mat.opacity = 0.42 * rainK;
+        e.rain.mat.opacity = 0.55 * rainK;
         if (rainK > 0) e.rain.update(dt);
-        if (soundEnabled) rainAudio.volume = 0.5 * Math.max(rainK, 0.15);
+        if (soundEnabled && rainGain) rainGain.gain.setTargetAtTime(0.5 * Math.max(rainK, 0.15), actx.currentTime, 0.3);
 
         // 창·벽등·텐트: midRadius부터 신호
         const midK = ramp(d, cfg.midRadius, cfg.nearRadius);
-        const sig = morseOn(t / 0.14) ? 1 : 0;
         if (e.b1) {
           const nearK = ramp(d, cfg.nearRadius, 3);                    // 아주 가까우면 번짐을 줄여 창 안(계단)이 보이게
           e.b1.winGlow.material.opacity = ((0.15 + 0.6 * sig) * midK + (e.revealed ? 0.2 : 0)) * (1 - 0.75 * nearK);
@@ -519,9 +550,10 @@
         e.tentMats.forEach((m) => { m.emissiveIntensity = (0.08 + 0.22 * sig) * midK; });
         if (soundEnabled && beepGain && actx) beepGain.gain.setTargetAtTime(sig * 0.12 * midK, actx.currentTime, 0.006);
 
+        if (e.revealed && d > cfg.midRadius) e.revealed = false;       // 멀리 나갔다 오면 다시 찍을 수 있게
         if (!e.revealed && d <= cfg.nearRadius && e.b1) {
           e.revealed = true; e.revealT = t; flashT = t;
-          if (soundEnabled) { thunderAudio.currentTime = 0; thunderAudio.play().catch(() => {}); }
+          playThunder();
         }
       });
       // 번개 섬광
