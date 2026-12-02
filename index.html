@@ -615,6 +615,8 @@
       get d() { const o = objects[0]; return o ? o.d : null; },
       get ready() { const e = active.get(1); return !!(e && e.b1 && e.tent); },
       setFake(lat, lng) { locar.fakeGps(lng, lat, null, 3); },
+      get t() { return clock.elapsedTime; },
+      opts(o) { locar.setGpsOptions(o); },
       look(yaw, pitch) { app.camera.rotation.set(THREE.MathUtils.degToRad(pitch), THREE.MathUtils.degToRad(yaw), 0, "YXZ"); }
     };
 
